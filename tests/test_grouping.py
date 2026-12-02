@@ -12,7 +12,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from app.addressing import parse_address, parse_frames, report_content_hash  # noqa: E402
 from app.grouping import (  # noqa: E402
     LoadTable,
+    blocking_claims,
     build_groups,
+    claims_by_report,
+    group_claim_view,
     group_id_for,
     resolve_report,
     signature_key,
@@ -181,6 +184,57 @@ class GroupingTests(unittest.TestCase):
         h1 = report_content_hash("P1", [0x555555554123, 0x7F0000001234])
         h2 = report_content_hash("P1", parse_frames(["0x555555554123", "0x7f0000001234"]))
         self.assertEqual(h1, h2)
+
+
+class ClaimViewTests(unittest.TestCase):
+    """认领与分组的对应关系（纯函数）：未交回认领号跟着被覆盖的报告走。"""
+
+    def setUp(self):
+        self.claim_a = {
+            "claim_id": "c-aaa", "owner_name": "张三",
+            "created_at": "2026-12-02T00:00:01Z", "report_ids": ["R1", "R2"],
+        }
+        self.claim_b = {
+            "claim_id": "c-bbb", "owner_name": "李四",
+            "created_at": "2026-12-02T00:00:02Z", "report_ids": ["R9"],
+        }
+
+    def test_claims_by_report_expands_frozen_lists(self):
+        by_report = claims_by_report([self.claim_a, self.claim_b])
+        self.assertEqual([c["claim_id"] for c in by_report["R1"]], ["c-aaa"])
+        self.assertEqual([c["claim_id"] for c in by_report["R2"]], ["c-aaa"])
+        self.assertEqual([c["claim_id"] for c in by_report["R9"]], ["c-bbb"])
+        self.assertNotIn("R3", by_report)
+
+    def test_group_claim_view_lists_covering_claims(self):
+        by_report = claims_by_report([self.claim_a, self.claim_b])
+        # 组 {R1, R2, R3}：c-aaa 覆盖 R1/R2（R3 是后来入组的，不在冻结清单）
+        view = group_claim_view(["R1", "R2", "R3"], by_report)
+        self.assertEqual(len(view), 1)
+        self.assertEqual(view[0]["claim_id"], "c-aaa")
+        self.assertEqual(view[0]["owner_name"], "张三")
+        self.assertEqual(view[0]["covered_report_ids"], ["R1", "R2"])
+        # 与本组无关的认领不出现
+        self.assertEqual(group_claim_view(["R5", "R6"], by_report), [])
+
+    def test_group_claim_view_follows_reports_after_split(self):
+        """拆组：认领冻结清单不变，认领号随被覆盖报告出现在各自新组。"""
+        by_report = claims_by_report([self.claim_a])
+        # R1 留在原组、R2 移到新组 → 两个组都列出 c-aaa
+        view_old = group_claim_view(["R1", "R3"], by_report)
+        view_new = group_claim_view(["R2"], by_report)
+        self.assertEqual([c["claim_id"] for c in view_old], ["c-aaa"])
+        self.assertEqual(view_old[0]["covered_report_ids"], ["R1"])
+        self.assertEqual([c["claim_id"] for c in view_new], ["c-aaa"])
+        self.assertEqual(view_new[0]["covered_report_ids"], ["R2"])
+
+    def test_blocking_claims_lists_all_blockers(self):
+        """整组认领冲突：列出挡住本次认领的全部认领号。"""
+        by_report = claims_by_report([self.claim_a, self.claim_b])
+        blocking = blocking_claims(["R1", "R9", "R10"], by_report)
+        self.assertEqual([b["claim_id"] for b in blocking], ["c-aaa", "c-bbb"])
+        # 无占用时不挡
+        self.assertEqual(blocking_claims(["R10", "R11"], by_report), [])
 
 
 if __name__ == "__main__":

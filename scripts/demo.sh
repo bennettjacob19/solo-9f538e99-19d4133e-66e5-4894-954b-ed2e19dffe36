@@ -63,4 +63,35 @@ post -s -o /tmp/stale.json -w '旧表提交 HTTP %{http_code}\n' -X POST "$BASE/
     {"name":"app","build_id":"a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4","base":"0x400000000000","start":"0x400000000000","end":"0x400000004000"}]}'
 cat /tmp/stale.json | j
 
+say "7. 整组认领：值班员张三凭已定位报告 demo-r1 接手其所在整组（此时 A 组=[r1,r2,r4]）"
+CLAIM_JSON=$(post -X POST "$BASE/api/claims" -d '{"owner_name":"张三","report_id":"demo-r1"}')
+echo "$CLAIM_JSON" | j
+CLAIM_ID=$(echo "$CLAIM_JSON" | "$PY" -c "import json,sys; print(json.load(sys.stdin)['claim_id'])")
+
+say "8. 凭认领号查负责人与接手时冻结的清单（之后移组/重启也原样可查）"
+curl -sS "$BASE/api/claims/$CLAIM_ID" | j
+
+say "9. 组内有未交回认领：李四再认领同组（经 demo-r2）→ 409 并列出挡路认领号"
+post -s -o /tmp/claim_conflict.json -w '重复认领 HTTP %{http_code}\n' -X POST "$BASE/api/claims" \
+  -d '{"owner_name":"李四","report_id":"demo-r2"}'
+cat /tmp/claim_conflict.json | j
+
+say "10. 归组查询：A 组列出未交回的认领号"
+curl -sS "$BASE/api/groups" | "$PY" -c "
+import json,sys
+resp=json.load(sys.stdin)
+for g in resp['groups']:
+    print(g['group_id'], 'count=', g['report_count'], 'active_claims=', json.dumps(g.get('active_claims',[]), ensure_ascii=False))
+print('summary=', json.dumps(resp['summary'], ensure_ascii=False))
+"
+
+say "11. 凭认领号交回（只释放这份清单）→ 之后李四可正常认领"
+post -X POST "$BASE/api/claims/$CLAIM_ID/return" | j
+CLAIM2_JSON=$(post -X POST "$BASE/api/claims" -d '{"owner_name":"李四","report_id":"demo-r2"}')
+echo "$CLAIM2_JSON" | j
+CLAIM2_ID=$(echo "$CLAIM2_JSON" | "$PY" -c "import json,sys; print(json.load(sys.stdin)['claim_id'])")
+
+say "12. 收尾：交回李四的认领（库回到无活跃认领状态，本脚本可重复演示）"
+post -X POST "$BASE/api/claims/$CLAIM2_ID/return" | j
+
 say "完成。完整断言版自测: python3 scripts/self_test.py $BASE"

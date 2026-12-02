@@ -4,10 +4,12 @@
 接收崩溃报告（报告号、进程启动标识、Linux 栈帧绝对地址）与按进程启动标识另行提交的
 **装载表**（装载区间、基址、GNU Build ID、修订号），把绝对地址归一化为
 **(GNU Build ID, 模块内偏移)** 的有序序列：整串相同的报告归入一组，定位不全的报告单列。
+值班员还可凭姓名 + 已定位报告号**整组认领**：认领号可查负责人与接手时冻结的清单，
+装载表更正导致报告移组、或服务重启后，清单仍原样可查。
 
 - 启动方式：Docker Compose（推荐）或本地 uvicorn
 - 演示入口：<http://localhost:8000/docs>（FastAPI 自动生成的 Swagger UI，可直接 Try it out）
-- 自测：`python3 scripts/self_test.py http://127.0.0.1:8000`（纯标准库，48 项断言）
+- 自测：`python3 scripts/self_test.py http://127.0.0.1:8000`（纯标准库，89 项断言）
 
 ---
 
@@ -23,10 +25,18 @@
 | 按栈帧顺序比对 Build ID 和模块内偏移 | `app/grouping.py::resolve_report` | 逐帧用 `[start, end)` 找模块，`offset = addr - base`，Build ID 小写；签名为有序 `[(build_id, offset), ...]` |
 | 整串相同的报告归一组 | `build_groups` | 签名 canonical JSON 为键，`group_id = g- + sha256(签名)[:12]`（确定性，跨运行/跨库一致）；**键中不含绝对地址、模块名、进程标识**，因此 ASLR 换基址不影响归组 |
 | 定位不全的单列 | 响应顶层 `unresolved` | 任一帧无法定位即进入单列，给出 `reason`（`no_load_table` / `address_outside_load_interval`）与逐帧 `missing_frames` |
-| 分组、报告清单、次数取自同一状态 | `GET /api/groups` | 报告与当前表在**同一个 SQLite 只读快照事务**中读取，归组在该快照数据上一次计算；响应含 `state_fingerprint` 与 `summary`，组内 `report_count` 与清单长度一致 |
+| 分组、报告清单、次数取自同一状态 | `GET /api/groups` | 报告、当前表与认领在**同一个 SQLite 只读快照事务**中读取，归组在该快照数据上一次计算；响应含 `state_fingerprint` 与 `summary`，组内 `report_count` 与清单长度一致 |
 | 补交或更正生效后按新表归组 | 归组始终读取每进程 `MAX(revision)` | 更高修订的更正表提交后，再次查询即按新表归组（自测验证 R4 从 unresolved 移入目标组） |
+| **新增：凭姓名+已定位报告号接手该报告当前所在整组** | `POST /api/claims` → `claims` + `claim_items` 表 | 在 `BEGIN IMMEDIATE` 写事务内完成“快照算组 → 查占用 → 冻结清单落库”；报告号不存在 → `404 report_not_found`；报告定位不全 → `409 report_unresolved`（附帧级原因） |
+| **凭认领号查负责人和接手时的清单** | `GET /api/claims/{claim_id}` | 返回负责人、接手时的组/签名/状态指纹与冻结清单；并标注每份报告在当前状态下的所在组（`current_group_id` / `in_anchor_group`） |
+| **清单在移组或重启后仍可查；后来入组的不自动加入** | `claim_items` 冻结快照只增不删 | 认领时把整组 `report_id + content_hash` 落库；移组、重启后凭认领号原样查出（已实测）；后入组报告不进清单 |
+| **组内有未交回认领时整组认领退回，列出全部挡路认领号** | 认领冲突检查（`app/grouping.py::blocking_claims`） | 当前组任一成员被未交回认领覆盖 → `409 group_claim_conflict`，`details.blocking_claim_ids` 列出**所有**挡路认领号（含负责人与各自覆盖的报告） |
+| **凭认领号交回，只释放这份清单** | `POST /api/claims/{claim_id}/return` | 仅把该认领置为 `returned`（冻结清单保留可查）；重复交回幂等返回 `200 already_returned` |
+| **归组查询在各组列出尚未交回的认领号** | `GET /api/groups` 每组 `active_claims` | 认领号跟着被覆盖的报告走：拆组后各新组分别列出同一认领号；`summary.active_claims` 给全局计数 |
+| **上报/改表/交回与查询或认领重叠时，以同一份已提交状态确定组员和认领结果** | 事务边界：`BEGIN` 只读快照（查询）/ `BEGIN IMMEDIATE`（认领、交回、上报、改表） | SQLite WAL 快照隔离：每次查询/认领都在单一事务内读取同一份已提交状态；读写重叠压测中全部响应自洽（自测第 10 节） |
+| **认领失败不留下部分占用** | 冲突即抛异常 → 事务整体回滚 | 失败的认领不落任何行；自测验证失败后活跃认领集合不变、其它组可正常认领 |
 | Docker Compose 启动，从 /docs 演示 | `Dockerfile`、`docker-compose.yml` | 非 root 运行、命名卷持久化 SQLite、`/healthz` 健康检查；启动后访问 `/docs` |
-| 交付前自测换基址/不同构建/更正移组 | `scripts/self_test.py`、`tests/test_grouping.py` | 见第 6 节实测结果 |
+| 交付前自测换基址/不同构建/更正移组/**拆组/合组/并发认领** | `scripts/self_test.py`、`tests/test_grouping.py` | 见第 6 节实测结果 |
 
 ---
 
@@ -36,19 +46,19 @@
 .
 ├── app/
 │   ├── __init__.py
-│   ├── main.py        # FastAPI 路由、事务边界、异常处理、/docs
-│   ├── models.py      # Pydantic 请求模型与地址/区间校验
+│   ├── main.py        # FastAPI 路由、事务边界、异常处理、/docs（含认领端点）
+│   ├── models.py      # Pydantic 请求模型与地址/区间校验（含 ClaimCreate）
 │   ├── addressing.py  # 地址解析、Build ID 规范化、canonical JSON、哈希
-│   ├── db.py          # SQLite 连接、schema、WAL
-│   ├── grouping.py    # 纯归组逻辑（解析/签名/分组/状态指纹），可单测
+│   ├── db.py          # SQLite 连接、schema（reports/map_versions/claims/claim_items）、WAL
+│   ├── grouping.py    # 纯归组逻辑 + 认领-分组对应关系（可单测）
 │   └── errors.py      # 统一错误信封与 422/409 处理
 ├── scripts/
-│   ├── self_test.py   # 端到端断言自测（纯标准库，48 项，可重复运行）
-│   ├── demo.sh        # curl 手工演示完整场景
+│   ├── self_test.py   # 端到端断言自测（纯标准库，89 项，可重复运行）
+│   ├── demo.sh        # curl 手工演示完整场景（含整组认领流程）
 │   └── run_local.sh   # 不用 Docker 时的本地启动脚本
 ├── tests/
 │   ├── __init__.py
-│   └── test_grouping.py  # 8 个单元测试（地址解析/换基址/异构建/移组/顺序）
+│   └── test_grouping.py  # 12 个单元测试（地址/归组/移组/认领视图）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── requirements.txt
@@ -124,6 +134,22 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
 **⑥ 旧表防护**：给 `demo-p-stale` 先交 rev2，再补交 rev1 → `409 stale_revision`
 （`details.current_revision=2`），`GET /api/maps/demo-p-stale` 仍是 rev2。
 
+**⑦ 整组认领**：`POST /api/claims` 提交 `{"owner_name":"张三","report_id":"demo-r1"}`，
+接手 demo-r1 当前所在的 A 组 → `201`，返回认领号与冻结清单 `[demo-r1, demo-r2, demo-r4]`
+（⑤之后 r4 已移入 A 组）。
+
+**⑧ 凭认领号查询**：`GET /api/claims/{claim_id}` → 负责人“张三”、接手时的组/签名/
+状态指纹与冻结清单；每份报告附当前所在组标注。
+
+**⑨ 冲突认领**：李四 `POST /api/claims`（`report_id=demo-r2`，同组）→
+`409 group_claim_conflict`，`details.blocking_claim_ids` 列出张三的认领号。
+
+**⑩ 归组查询看认领**：`GET /api/groups` → A 组 `active_claims` 列出该认领号
+（含负责人与覆盖清单），B 组为空，`summary.active_claims=1`。
+
+**⑪ 交回与再认领**：`POST /api/claims/{claim_id}/return` → `200 returned`，
+只释放这份清单；李四随即认领成功（清单为当前整组）。
+
 也可以直接运行 `bash scripts/demo.sh` 自动执行上述 curl 流程（带 json 美化与状态码）。
 
 ---
@@ -138,10 +164,14 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
 | `POST /api/maps` | 提交装载表；201 accepted / 200 duplicate / 409 旧修订或同修订异内容 / 422 |
 | `GET /api/maps` | 各进程当前生效表（`MAX(revision)`） |
 | `GET /api/maps/{process_start_id}?history=true` | 当前表；`history=true` 附带全部修订（倒序） |
-| `GET /api/groups` | **核心查询**：同一快照状态下的分组、每组报告清单与计数、unresolved、summary、fingerprint |
+| `GET /api/groups` | **核心查询**：同一快照状态下的分组、每组报告清单与计数、**各组未交回认领号**、unresolved、summary、fingerprint |
+| `POST /api/claims` | **整组认领**：`{"owner_name","report_id"}`；201 claimed / 404 报告不存在 / 409 报告定位不全 / 409 组内有未交回认领（列出全部挡路认领号） |
+| `GET /api/claims?status=active\|returned` | 认领单清单（可按状态过滤） |
+| `GET /api/claims/{claim_id}` | 凭认领号查负责人与接手时冻结的清单（附各报告当前所在组）；404 认领号不存在 |
+| `POST /api/claims/{claim_id}/return` | 凭认领号交回，只释放这份清单；重复交回 200 already_returned（幂等） |
 | `GET /` | 中文导航页（链接到 /docs、/api/groups 等） |
 | `GET /docs` `/redoc` `/openapi.json` | FastAPI 自带文档 |
-| `/reports`、`/maps`、`/groups`（及 `/maps/{id}`） | 不带 `/api` 前缀的短路径别名（不进 OpenAPI） |
+| `/reports`、`/maps`、`/groups`、`/claims`（及各自子路径） | 不带 `/api` 前缀的短路径别名（不进 OpenAPI） |
 
 统一错误信封：
 
@@ -158,7 +188,8 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
   "snapshot": { "read_consistency": "single_sqlite_snapshot_transaction",
                 "reports_total": 5, "map_processes": 5,
                 "current_map_revisions": { "P-...-corr": 2, "P-...-base1": 1 } },
-  "summary": { "reports_total": 5, "resolved_reports": 4, "unresolved_reports": 1, "groups": 2 },
+  "summary": { "reports_total": 5, "resolved_reports": 4, "unresolved_reports": 1,
+               "groups": 2, "active_claims": 1 },
   "groups": [
     { "group_id": "g-8231a8f6b804",
       "signature": [ {"frame_index": 0, "build_id": "a1b2…", "offset": 291, "offset_hex": "0x123"}, … ],
@@ -166,11 +197,35 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
       "report_count": 3,
       "reports": [ { "report_id": "demo-r1", "process_start_id": "demo-p-base1",
                      "frames": [93824992231715, 139637976732212], "frames_hex": ["0x…","0x…"],
-                     "table_revision": 1, "resolved_frames": [ …每帧 Build ID/基址/区间/偏移… ] } ] }
+                     "table_revision": 1, "resolved_frames": [ …每帧 Build ID/基址/区间/偏移… ] } ],
+      "active_claims": [ { "claim_id": "c-284e50b71364", "owner_name": "张三",
+                           "created_at": "2026-12-02T17:52:23.214Z",
+                           "covered_report_ids": ["demo-r1", "demo-r2", "demo-r4"] } ] }
   ],
   "unresolved": [ { "report_id": "demo-r5", "reason": "no_load_table",
                     "missing_frames": [ {"frame_index": 0, "address_hex": "0x7f99…", "reason": "no_load_table", "detail": "…"} ] } ]
 }
+```
+
+`POST /api/claims` 201 响应与 `GET /api/claims/{claim_id}` 响应（摘要）：
+
+```json
+{ "status": "claimed", "claim_id": "c-284e50b71364", "owner_name": "张三",
+  "anchor_report_id": "demo-r1", "group_id": "g-8231a8f6b804",
+  "signature_string": "[[\"a1b2…\",291],[\"c3d4…\",4660]]",
+  "report_count": 3, "report_ids": ["demo-r1", "demo-r2", "demo-r4"],
+  "state_fingerprint": "648e06c693c838ba", "created_at": "2026-12-02T17:52:23.214Z" }
+```
+
+```json
+{ "claim_id": "c-284e50b71364", "owner_name": "张三", "anchor_report_id": "demo-r1",
+  "group_id": "g-8231a8f6b804", "status": "active",
+  "created_at": "2026-12-02T17:52:23.214Z", "returned_at": null,
+  "state_fingerprint": "648e06c693c838ba", "current_state_fingerprint": "648e06c693c838ba",
+  "item_count": 3,
+  "items": [ { "report_id": "demo-r1", "content_hash": "9931…",
+               "current_resolved": true, "current_group_id": "g-8231a8f6b804",
+               "in_anchor_group": true }, … ] }
 ```
 
 ### 归组算法要点
@@ -181,9 +236,23 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
 3. 命中帧计算 `offset = addr - base`，Build ID 去空白转小写；签名元素只保留
    `(build_id, offset)` 与帧序。
 4. 仅当**所有帧**都定位成功才参与分组；签名的 canonical JSON 相同即同组，组 ID 由签名哈希派生。
-5. 一次 `/api/groups` 调用在一个显式 `BEGIN` 只读事务内取齐报告与当前表（SQLite WAL
-   快照隔离），Python 归组只使用这份快照；响应里的分组、清单、计数与 `state_fingerprint`
-   同源。写路径用 `BEGIN IMMEDIATE` + 主键/唯一约束保证查重-插入的并发安全。
+5. 一次 `/api/groups` 调用在一个显式 `BEGIN` 只读事务内取齐报告、当前表与未交回认领
+   （SQLite WAL 快照隔离），Python 归组只使用这份快照；响应里的分组、清单、计数、
+   各组认领号与 `state_fingerprint` 同源。写路径用 `BEGIN IMMEDIATE` + 主键/唯一约束
+   保证查重-插入的并发安全。
+
+### 认领语义要点
+
+1. `POST /api/claims` 在 `BEGIN IMMEDIATE` 写事务内完成全部判断与写入：
+   快照算组 → 锚报告所在组即接手范围 → 检查组内是否有未交回认领 → 冻结清单落库。
+   与并发的上报/改表/交回互斥；任一步失败整体回滚，**不留部分占用**。
+2. 冻结清单（`claim_items`）在认领时一次性写入、之后只读：报告移组、服务重启都不影响
+   凭认领号查到的负责人与清单；后来入组的报告不会出现在清单里。
+3. 冲突判定与 `/api/groups` 的 `active_claims` 同源：未交回认领按“覆盖当前组员”计算，
+   因此拆组后认领号随被覆盖报告出现在各新组，合组后自然收拢；交回只改 `claims.status`，
+   只释放该认领的清单，历史认领单仍可查（`status=returned`）。
+4. 认领响应与认领单都记录 `state_fingerprint`（接手时的已提交状态指纹），便于事后核对
+   “接手时看到的是哪份状态”。
 
 ---
 
@@ -199,26 +268,27 @@ bash scripts/run_local.sh                       # 默认 DB=data/crash_groups.db
 ```
 $ python3 -m unittest discover -s tests -t . -v
 ...
-Ran 8 tests in 0.001s
+Ran 12 tests in 0.001s
 OK
 ```
 
 覆盖：地址多写法解析与越界拒绝；换基址同签名/同组 ID；不同 Build ID 分组；
 旧错表部分定位进 unresolved 且帧级原因正确；**revision 2 更正后 R4 移入目标组**；
-帧顺序不同则不同组；内容哈希跨地址写法稳定。
+帧顺序不同则不同组；内容哈希跨地址写法稳定；**认领-分组对应关系**（冻结清单展开、
+组内认领视图、拆组后认领号随报告走、冲突时列出全部挡路认领号）。
 
 ### 6.2 端到端自测（对真实 HTTP 服务 + 真实 SQLite）
 
 ```
 $ python3 -I scripts/self_test.py http://127.0.0.1:8000
-SELF-TEST http://127.0.0.1:8000 运行 20261202135400-a56f79：48/48 通过
-SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 等全部断言通过）
+SELF-TEST http://127.0.0.1:8000 运行 20261202175040-644ce9：89/89 通过
+SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 / 整组认领 / 拆组合组 / 并发认领 等全部断言通过）
 ```
 
-- 全新数据库首轮：**48/48 PASS**（日志 `/tmp/selftest-final-A.log`）。
-- 同一持久库不改代码再跑一轮（脚本按本次 RUN 前缀隔离场景断言）：**48/48 PASS**
-  （`/tmp/selftest-final-B.log`），证明脚本可重复执行、幂等数据不干扰。
-- 交付前最终一轮（加入短路径别名后，全新库）：**48/48 PASS**（`/tmp/selftest-final-C.log`）。
+- 全新数据库首轮：**89/89 PASS**。
+- 同一持久库不改代码连跑 3 轮（脚本按本次 RUN 前缀 + 每次运行唯一的 Build ID 隔离场景）：
+  **89/89 PASS × 3**，证明脚本可重复执行、历史数据（含已交回认领）不干扰。
+- 另在跑过 demo.sh 的非干净库上再跑一轮：**89/89 PASS**。
 
 三大必测场景的实测输出（最终轮）：
 
@@ -235,51 +305,96 @@ SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 等全部断言
   `…` 变为 `c8d1…` 一类的新值；随后重放 rev1 原始内容仅返回 duplicate 且当前修订仍为 2、
   归组不回退；新进程先有 rev2 再交 rev1 得到 `409 stale_revision`。
 
+认领场景实测输出（自测第 8–10 节，全部 PASS）：
+
+- **整组认领**：张三凭 `R-…-c1` 提交 `POST /api/claims` → `201`，认领号 `c-…`，
+  冻结清单恰为当时整组 `[RC1, RC2]`；`GET /api/claims/{claim_id}` 返回负责人“张三”、
+  接手时的组 ID/签名/状态指纹与清单；`GET /api/groups` 在该组 `active_claims` 列出
+  认领号、负责人与 `covered_report_ids`。
+- **冲突与占用**：李四再认领同组（经 RC2，或经未被覆盖的新报告 RC4）→
+  `409 group_claim_conflict`，`blocking_claim_ids == [C1]`；失败后本运行活跃认领仍只有
+  C1（**不留部分占用**），另一组可正常认领并交回。
+- **冻结清单语义**：认领后新报告 RC4 入组（组增至 3 份），C1 的清单仍是 `[RC1, RC2]`，
+  组视图里 C1 的 `covered_report_ids` 也仍只有这 2 份（**后来入组不自动加入**）。
+- **交回**：`POST /api/claims/{C1}/return` → `200 returned`，`released_report_ids=[RC1,RC2]`；
+  归组查询该组 `active_claims` 清空；重复交回 → `200 already_returned`（幂等）；
+  交回后认领单仍可查（`status=returned`，清单原样保留）；同组可再认领，
+  新认领清单为当前整组 `[RC1, RC2, RC4]`。
+- **拆组**：PC2 提交 rev2（app 换 Build ID）→ RC2 独自移到新组，原组剩 `{RC1, RC4}`；
+  两个组都列出同一认领号 C5（各附与组员的交集）；凭 C5 仍查得到完整冻结清单，
+  且标注 RC2 `in_anchor_group=false`、`current_group_id` 指向新组。
+- **合组**：PC2 提交 rev3（改回原 Build ID）→ RC2 并回原组 `{RC1, RC2, RC4}`，
+  组 ID 与接手时一致，C5 的覆盖恢复为完整清单。
+- **并发认领**：8 个线程同时认领同组 → 恰好 `1×201 + 7×409`，每个 409 的
+  `blocking_claim_ids` 都等于赢家的认领号；事后本运行恰有 1 份活跃认领。
+- **读写重叠一致性**：1 个线程连续提交新修订装载表与新报告（报告随之移组/变为定位不全），
+  3 个线程并发 `GET /api/groups`——期间全部响应自洽（每组 count==清单长度、
+  计数合计与 summary 一致、认领覆盖 ⊆ 组员），即每次查询都基于同一份已提交状态。
+- **重启后认领可查**：认领 `c-396cddf8dd6f`（值班员甲，清单 `[restart-r1, restart-r2]`）
+  落库后杀掉 uvicorn、以同一 DB 重启，`GET /api/claims/c-396cddf8dd6f` 原样返回
+  负责人与清单，`GET /api/groups` 对应组仍列出该认领号。
+
 其它实测：
 
-- `bash scripts/demo.sh`（curl 手工流程，固定 `demo-*` ID，干净库）退出码 0；
-  冲突提交与旧表提交均打印 `HTTP 409`；最终 `GET /api/groups` 为
-  `summary={reports_total:5, resolved_reports:4, unresolved_reports:1, groups:2}`，
-  A 组 `[demo-r1, demo-r2, demo-r4]`、B 组 `[demo-r3]`、unresolved `[demo-r5]`。
+- `bash scripts/demo.sh`（curl 手工流程，固定 `demo-*` ID）在干净库与同一持久库上
+  连续两遍均退出码 0（脚本收尾会交回全部认领）；冲突提交与旧表提交均打印 `HTTP 409`；
+  认领演示输出：张三认领 A 组（清单 `[demo-r1,demo-r2,demo-r4]`）→ 李四重复认领
+  `HTTP 409` 且 `blocking_claim_ids` 列出张三的认领号 → 归组查询 A 组
+  `active_claims` 含该认领、`summary.active_claims=1` → 交回后李四认领成功。
 - **并发幂等竞赛**：12 个线程同时用同一新报告号提交完全相同内容 →
   状态分布 `{201 accepted: 1, 200 duplicate: 11}`，耗时 0.06s，该进程下库中仅 1 行。
 - **嵌套 DB 目录**：`DB_PATH=/tmp/gsb-nested/a/b/crash.db` 时自动创建多级父目录并初始化 schema。
-- **接口/文档**：`GET /docs` 返回含 Swagger UI 的页面（200）；`/openapi.json` 含全部路径；
-  非法地址 `0xZZZ` 返回 `422 validation_error` 且错误体可正常 JSON 序列化；
-  未知进程查表返回 `404 map_not_found`；`docker-compose.yml` 通过 PyYAML 结构校验。
+- **接口/文档**：`GET /docs` 返回含 Swagger UI 的页面（200）；`/openapi.json` 含全部路径
+  （含 `/api/claims`、`/api/claims/{claim_id}`、`/api/claims/{claim_id}/return`，
+  标签分组含“认领”）；非法地址 `0xZZZ` 返回 `422 validation_error` 且错误体可正常
+  JSON 序列化；未知进程查表返回 `404 map_not_found`；未知认领号返回
+  `404 claim_not_found`；`docker-compose.yml` 通过 PyYAML 结构校验。
 
 ### 6.3 自测过程中发现并修复的缺陷（如实记录）
 
-首轮端到端自测暴露 2 个真实缺陷，均已修复并回归全绿：
+本轮（认领功能）端到端自测暴露 1 个测试脚本缺陷，已修复并回归全绿：
 
-1. `GET /api/groups` 的“每进程最大修订”子查询别名是 `max_rev`，JOIN 条件误写
-   `cur.max_revision` → `sqlite3.OperationalError: no such column`，该端点 500。
-   已改为 `cur.max_rev`（`app/main.py`）。
-2. 自定义 422 处理器直接 `JSONResponse(exc.errors())`，而 Pydantic 错误 `ctx` 里携带
-   `AddressError` 异常对象，导致 JSON 序列化 `TypeError`，非法地址也变成 500。
-   已在 `app/errors.py` 中用 `json.dumps(..., default=str)` 先净化错误结构。
+1. `scripts/self_test.py` 认领场景最初使用**固定** Build ID 常量，而归组是内容寻址的：
+   对同一持久库第二次运行时，上一轮运行的同签名报告并入本组，
+   “冻结清单恰为 [RC1, RC2]”等精确断言失败。已改为每次运行生成唯一 Build ID
+   （RUN 内常量），认领场景与历史数据完全隔离；修复后同一持久库连跑 3 轮 89/89。
 
-修复后连续多轮自测 48/48；单元测试 8/8。
+上一轮（基础归组）曾修复 2 个缺陷并回归：`GET /api/groups` 子查询别名
+`max_rev`/`max_revision` 不一致导致 500（改为 `cur.max_rev`）；自定义 422 处理器
+直接序列化含异常对象的 Pydantic 错误导致 500（`app/errors.py` 先净化错误结构）。
 
 ---
 
 ## 7. 交付前核对（改动清单）
 
-交付物全部位于 `/workspace`（git 仓库 `main` 分支，基线提交 `f29afc8` 为空树平台归档）：
+交付物全部位于 `/workspace`（git 仓库 `main` 分支）。本轮在上一轮基线上新增/修改：
 
 ```
-app/__init__.py app/addressing.py app/db.py app/errors.py app/grouping.py app/main.py app/models.py
-scripts/self_test.py scripts/demo.sh scripts/run_local.sh
-tests/__init__.py tests/test_grouping.py
-Dockerfile docker-compose.yml requirements.txt .dockerignore .gitignore README.md
+app/__init__.py     版本 1.0.0 → 1.1.0，补充认领术语
+app/db.py           新增 claims / claim_items 表与索引（CREATE IF NOT EXISTS，旧库自动升级）
+app/grouping.py     新增认领-分组纯函数：claims_by_report / group_claim_view / blocking_claims
+app/models.py       新增 ClaimCreate（owner_name + report_id）
+app/main.py         新增 _load_snapshot 共享快照；/api/groups 每组列未交回认领号；
+                    新增 POST/GET /api/claims、GET /api/claims/{id}、POST /api/claims/{id}/return；
+                    短路径别名 /claims*；导航页与 OpenAPI 描述更新
+scripts/self_test.py  48 → 89 项断言：新增第 8 节（认领生命周期）、第 9 节（拆组/合组）、
+                    第 10 节（8 线程并发认领 + 读写重叠快照一致性）
+scripts/demo.sh     新增第 7–12 步认领演示；收尾交回全部认领，脚本可重复运行
+tests/test_grouping.py  8 → 12 个单元测试（新增 ClaimViewTests）
+docker-compose.yml  镜像 tag 1.0.0 → 1.1.0
+README.md           本文件
+未改动：app/addressing.py、app/errors.py、Dockerfile、requirements.txt、
+        scripts/run_local.sh、.dockerignore、.gitignore
 ```
 
 核对动作与结果：
 
 - `python3 -m py_compile app/*.py scripts/self_test.py tests/*.py` → 通过；
 - `bash -n scripts/demo.sh scripts/run_local.sh` → 通过；
-- `python3 -m unittest discover -s tests -t .` → 8/8 OK；
-- `scripts/self_test.py` 对运行中服务 → 48/48 PASS（多轮）；
+- `python3 -m unittest discover -s tests -t .` → 12/12 OK；
+- `scripts/self_test.py` 对运行中服务 → 89/89 PASS（全新库 1 轮 + 同一持久库 3 轮 + demo 库 1 轮）；
+- `bash scripts/demo.sh` → 连续两遍退出码 0；
+- 服务重启后凭认领号查负责人与冻结清单 → 实测通过；
 - `docker-compose.yml` YAML 解析与字段核对 → 通过；
 - `.gitignore` 已忽略 `__pycache__/`、`data/`、`*.db*`；`.dockerignore` 排除 `.git`、
   测试/脚本/文档与本地数据，镜像只含 `requirements.txt` 与 `app/`。
@@ -299,16 +414,27 @@ Dockerfile docker-compose.yml requirements.txt .dockerignore .gitignore README.m
 - 按栈帧顺序解析 `(Build ID, 模块内偏移=地址-基址)`，整串相同归一组；定位不全报告单列并给帧级原因。
 - `/api/groups` 在单一 SQLite 快照事务内产出分组、清单与计数，附状态指纹；
   补交/更正（新修订）后立即按新表归组——换基址、不同构建、更正移组三场景均有自动化断言与实测输出。
+- **认领 API（本轮新增）**：
+  - `POST /api/claims` 凭姓名 + 已定位报告号接手其当前所在整组，冻结清单落库；
+  - `GET /api/claims/{claim_id}` 凭认领号查负责人与接手时的清单——移组、重启后原样可查，
+    后来入组的报告不自动加入；
+  - 组内有未交回认领时整组认领 `409` 退回并列出全部挡路认领号；
+  - `POST /api/claims/{claim_id}/return` 凭认领号交回，只释放这份清单（重复交回幂等）；
+  - `/api/groups` 各组列出尚未交回的认领号（含负责人与覆盖报告）；
+  - 查询与认领都在同一事务快照上确定组员与认领结果；认领失败整体回滚不留部分占用。
 - Dockerfile + docker-compose.yml（端口 8000、命名卷、健康检查、非 root），`/docs` 可交互演示；
-  另附 curl 演示脚本、48 项端到端自测、8 项单元测试。
+  另附 curl 演示脚本、89 项端到端自测、12 项单元测试。
 
 ### 实测结果
 
-- 单元测试 8/8 通过；端到端自测 48/48 通过（全新库与重复运行均绿）；curl demo 退出 0；
-  12 线程同号并发竞赛为 1×201 + 11×200 且仅 1 行；过程中发现的 2 个缺陷已修复回归。
-- 三大必测场景结论：**换基址**（R1/R2 绝对地址随 ASLR 平移、偏移一致）同组；
-  **不同构建**（同偏移、Build ID A/B 不同）异组；**更正移组**（rev1 定位不全 → rev2 后
-  R4 进入 A 组，计数 2/1/2 → 3/1/1 分组/未决口径正确）。
+- 单元测试 12/12 通过；端到端自测 89/89 通过（全新库、同一持久库连跑 3 轮、demo 库各一轮均绿）；
+  curl demo 连续两遍退出 0；8 线程并发认领同组为 1×201 + 7×409 且仅 1 份活跃认领；
+  读写重叠压测期间全部查询响应自洽；服务重启后认领清单实测可查；
+  过程中发现的 1 个测试脚本缺陷已修复回归。
+- 场景结论：**换基址**同组；**不同构建**异组；**更正移组**（rev1 定位不全 → rev2 后
+  R4 进入 A 组）；**拆组**（RC2 移出，两个组都列出同一认领号、冻结清单不变）；
+  **合组**（RC2 并回，组 ID 与接手时一致，认领覆盖恢复完整）；**并发认领**互斥且
+  失败方列出赢家认领号、不留部分占用。
 
 ### 待补项 / 已知限制
 
@@ -320,12 +446,15 @@ Dockerfile docker-compose.yml requirements.txt .dockerignore .gitignore README.m
 2. **/docs 静态资源走公网 CDN**（FastAPI 默认 jsdelivr）；在完全离线的内网演示环境，
    可把 `swagger-ui-dist` 的 `swagger-ui-bundle.js`/`swagger-ui.css` 放入 `app/static/`
    并以 `swagger_js_url/swagger_css_url` 改挂本地 `/static`（当前未内置 vendored 资源）。
-3. **暂无鉴权与多租户**：定位为值班内网工具；如需接入 SSO/Token 或操作审计，可在路由层加依赖。
+3. **暂无鉴权与多租户**：认领只记录值班员自报姓名，未校验身份；定位为值班内网工具，
+   如需接入 SSO/Token 或操作审计，可在路由层加依赖。
 4. **报告不可更正**：题面规定同号内容冲突即退回，因此报告本身没有“改内容”端点；
    更正通过装载表新修订实现（已覆盖“更正移组”）。若未来需要报告勘误，可引入
    “报告号 + 版本”或单独更正单。
-5. **归组在应用层全量计算**：当前数据量（值班场景）足够；已对
+5. **认领单不可改/不可删**：认领后不能改负责人或删减清单（只能交回后重新认领）；
+   历史认领单永久保留用于追溯，如需清理可加保留期任务。
+6. **归组在应用层全量计算**：当前数据量（值班场景）足够；已对
    `map_versions(process_start_id, revision DESC)` 建索引，报告按主键/排序读取；
    若报告量达到百万级，可增加分页/增量物化分组表。
-6. 自测脚本假设服务已启动（不负责拉起进程）；本地两条命令即可：
+7. 自测脚本假设服务已启动（不负责拉起进程）；本地两条命令即可：
    `bash scripts/run_local.sh` 与 `python3 scripts/self_test.py`。

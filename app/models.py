@@ -115,3 +115,22 @@ class MapCreate(BaseModel):
 
     def normalized_modules(self) -> List[dict]:
         return [m.normalized() for m in self.modules]
+
+
+class ClaimCreate(BaseModel):
+    """整组认领提交体：值班员报上姓名 + 一份已定位报告的编号。
+
+    服务以该报告**当前所在组**的全部成员作为本次接手的冻结清单。
+    """
+
+    owner_name: str = Field(..., min_length=1, max_length=200, description="值班员姓名（负责人）")
+    report_id: str = Field(..., min_length=1, max_length=200,
+                           description="已定位（全部帧可解析）的报告号；接手它当前所在的整组")
+
+    @field_validator("owner_name", "report_id")
+    @classmethod
+    def _strip_required(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("不能为空字符串")
+        return value

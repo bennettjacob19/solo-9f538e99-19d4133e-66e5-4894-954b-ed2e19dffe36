@@ -4,8 +4,13 @@
 - 每份报告一行，``report_id`` 为主键；内容指纹用于“同号同内容只计一次 / 内容冲突退回”。
 - 每张装载表按 ``(process_start_id, revision)`` 唯一存储全部历史版本；
   当前生效表 = 同进程 ``revision`` 最大的一行，迟到的低修订号在 API 层被拒绝。
+- 认领（claims）：一次认领把当时整组报告清单**冻结**进 ``claim_items``
+  （后来入组的报告不自动加入）；报告移组、服务重启后凭认领号仍可查
+  负责人与接手时的清单；``status`` 为 ``active``（未交回）或 ``returned``。
 - 每个请求使用独立连接；查询分组时在同一个显式只读事务内读取
-  报告与当前表，配合 SQLite WAL 的快照隔离，保证分组/清单/计数同源。
+  报告与当前表，配合 SQLite WAL 的快照隔离，保证分组/清单/计数同源；
+  认领在 ``BEGIN IMMEDIATE`` 写事务内完成“算组-查占用-落清单”，
+  失败整体回滚，不留下部分占用。
 """
 from __future__ import annotations
 
@@ -39,6 +44,38 @@ CREATE TABLE IF NOT EXISTS map_versions (
 
 CREATE INDEX IF NOT EXISTS idx_map_versions_proc_rev
     ON map_versions (process_start_id, revision DESC);
+
+-- 认领单：值班员凭一份已定位报告接手其当前所在整组。
+-- group_id / signature_string / state_fingerprint 记录接手时的归组状态，
+-- 供事后追溯（报告随后可能因装载表更正而移组）。
+CREATE TABLE IF NOT EXISTS claims (
+    claim_id           TEXT PRIMARY KEY,
+    owner_name         TEXT NOT NULL,
+    anchor_report_id   TEXT NOT NULL,
+    group_id           TEXT NOT NULL,
+    signature_string   TEXT NOT NULL,
+    state_fingerprint  TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'active'
+                       CHECK (status IN ('active', 'returned')),
+    created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    returned_at        TEXT
+);
+
+-- 认领时冻结的整组清单：只增不删（交回只改 claims.status），
+-- 因此报告移组或服务重启后，接手时的清单仍可原样查出；
+-- 后来才入组的报告不会出现在这里。
+CREATE TABLE IF NOT EXISTS claim_items (
+    claim_id      TEXT NOT NULL REFERENCES claims (claim_id),
+    report_id     TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,
+    PRIMARY KEY (claim_id, report_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_claim_items_report
+    ON claim_items (report_id);
+
+CREATE INDEX IF NOT EXISTS idx_claims_status
+    ON claims (status);
 """
 
 

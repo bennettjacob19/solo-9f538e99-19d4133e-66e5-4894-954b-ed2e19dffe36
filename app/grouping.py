@@ -268,6 +268,8 @@ def state_fingerprint(reports: Sequence[Mapping[str, Any]], tables: Mapping[str,
     """状态指纹：报告内容哈希 + 各进程当前表修订/内容哈希的规范化摘要。
 
     同一状态下重复查询指纹不变；补交/更正产生新修订后指纹变化。
+    认领单的创建/交回不改变归组输入，因此不影响本指纹——认领响应里
+    记录该指纹用于追溯“接手时看到的是哪份已提交状态”。
     """
     report_part = sorted(
         (r["report_id"], r.get("content_hash", "")) for r in reports
@@ -277,3 +279,70 @@ def state_fingerprint(reports: Sequence[Mapping[str, Any]], tables: Mapping[str,
         for pid, t in tables.items()
     )
     return sha256_hex(canonical_json({"reports": report_part, "tables": table_part}))[:16]
+
+
+# ---------------------------------------------------------------------------
+# 认领（claims）与分组的对应关系（纯函数，便于单测）
+# ---------------------------------------------------------------------------
+
+def claims_by_report(active_claims: Sequence[Mapping[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+    """把未交回认领按其冻结清单展开为 ``report_id -> [认领摘要, ...]``。
+
+    ``active_claims`` 每项需含 ``claim_id`` / ``owner_name`` / ``created_at`` /
+    ``report_ids``（冻结清单）。同一报告可能被多份历史认领覆盖（先交回再认领），
+    但同一时刻同一报告至多被一份未交回认领覆盖（认领冲突规则保证）。
+    """
+    by_report: Dict[str, List[Dict[str, Any]]] = {}
+    for claim in active_claims:
+        summary = {
+            "claim_id": claim["claim_id"],
+            "owner_name": claim["owner_name"],
+            "created_at": claim["created_at"],
+        }
+        for report_id in claim["report_ids"]:
+            by_report.setdefault(report_id, []).append(summary)
+    for refs in by_report.values():
+        refs.sort(key=lambda c: c["claim_id"])
+    return by_report
+
+
+def group_claim_view(
+    group_report_ids: Sequence[str],
+    by_report: Mapping[str, List[Mapping[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """某组当前成员覆盖到的未交回认领列表（归组查询用）。
+
+    返回按 ``claim_id`` 排序的列表，每项含认领号、负责人、接手时间与
+    ``covered_report_ids``（该认领冻结清单与本组当前成员的交集，
+    即“这份认领目前挡住本组哪些报告”）。
+    """
+    merged: Dict[str, Dict[str, Any]] = {}
+    for report_id in group_report_ids:
+        for ref in by_report.get(report_id, []):
+            entry = merged.get(ref["claim_id"])
+            if entry is None:
+                entry = {
+                    "claim_id": ref["claim_id"],
+                    "owner_name": ref["owner_name"],
+                    "created_at": ref["created_at"],
+                    "covered_report_ids": [],
+                }
+                merged[ref["claim_id"]] = entry
+            entry["covered_report_ids"].append(report_id)
+    view = list(merged.values())
+    for entry in view:
+        entry["covered_report_ids"].sort()
+    view.sort(key=lambda c: c["claim_id"])
+    return view
+
+
+def blocking_claims(
+    group_report_ids: Sequence[str],
+    by_report: Mapping[str, List[Mapping[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """整组认领的冲突检查：列出挡住本次认领的全部未交回认领。
+
+    与 :func:`group_claim_view` 同源——只要当前组任一成员被未交回认领覆盖，
+    整组认领就必须退回，并列出**所有**挡路的认领号。
+    """
+    return group_claim_view(group_report_ids, by_report)

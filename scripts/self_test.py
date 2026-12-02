@@ -12,10 +12,15 @@
   4. 不同构建：偏移相同、Build ID 不同 → 不同组；
   5. 定位不全（无表 / 帧在区间外）→ unresolved 单列并给逐帧原因；
   6. 更正装载表（新修订）生效后，报告从 unresolved 移入正确组；
-  7. 单次 /api/groups 响应内分组、清单、计数自洽，重复查询状态指纹一致。
+  7. 单次 /api/groups 响应内分组、清单、计数自洽，重复查询状态指纹一致；
+  8. 整组认领：凭姓名+已定位报告号接手整组；冻结清单凭认领号可查；
+     组内有未交回认领时整组认领退回并列出挡路认领号；交回只释放该份清单；
+  9. 拆组/合组（更正装载表）后，冻结清单不变、认领号随报告出现在各组；
+ 10. 并发认领同组恰好一人成功；读写重叠时每次查询都自洽（同一已提交状态）。
 
 每次运行使用唯一 ID 后缀；归组本身是内容寻址的（不同运行的同签名报告会
-按设计合并），因此本脚本的场景断言一律按本次 RUN 前缀过滤出自己的 5 份报告，
+按设计合并），因此本脚本的场景断言一律按本次 RUN 前缀过滤出自己的报告，
+认领场景另用独立的 Build ID/偏移，与主场景的组完全隔离。
 同时对服务返回的原始全量响应做全局自洽校验——可对同一个持久化数据库重复执行。
 退出码 0 = 全部断言通过；1 = 存在失败。
 """
@@ -23,6 +28,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 import time
 import uuid
 import urllib.error
@@ -68,6 +74,19 @@ R5 = f"R-{RUN}-5-notable"
 EXPECTED_SIG_A = [[BUILD_A, APP_OFF], [BUILD_LIBC, LIBC_OFF]]
 EXPECTED_SIG_B = [[BUILD_B, APP_OFF], [BUILD_LIBC, LIBC_OFF]]
 ALL_RUN_PIDS = {P_BASE1, P_BASE2, P_BUILD2, P_CORR, P_UNKNOWN, P_STALE}
+
+# ---- 认领场景专用：独立的 Build ID 与偏移，与主场景的组完全隔离 ----
+# Build ID 每次运行唯一（RUN 内常量）：归组是内容寻址的，
+# 若用固定值，上一次运行的同签名报告会并入本组，破坏精确清单断言。
+BUILD_C1 = "aa" + uuid.uuid4().hex[:38]  # 认领场景构建 1
+BUILD_C2 = "bb" + uuid.uuid4().hex[:38]  # 认领场景构建 2（另组）
+BUILD_C3 = "cc" + uuid.uuid4().hex[:38]  # 拆组后的构建 3
+CLAIM_APP_OFF = 0x321
+CLAIM_LIBC_OFF = 0x4321
+C1_APP, C1_LIBC = 0x600000001000, 0x7F3333331000
+C2_APP, C2_LIBC = 0x600000002000, 0x7F3333332000
+C3_APP, C3_LIBC = 0x600000003000, 0x7F3333333000
+OVL_APP_BASE = 0x600000100000  # 读写重叠场景的进程基址起点
 
 checks: List[Tuple[str, bool, str]] = []
 
@@ -126,6 +145,14 @@ def sig_pairs(group: dict) -> List[List[Any]]:
 def find_group(groups: List[dict], expected_sig: List[List[Any]]) -> Optional[dict]:
     for g in groups:
         if sig_pairs(g) == expected_sig:
+            return g
+    return None
+
+
+def group_of_report(groups: List[dict], report_id: str) -> Optional[dict]:
+    """在全量 groups 响应中找出包含指定报告的组。"""
+    for g in groups:
+        if any(r["report_id"] == report_id for r in g.get("reports", [])):
             return g
     return None
 
@@ -458,6 +485,287 @@ def main() -> int:
     check("装载表历史包含 rev2、rev1（倒序）",
           status == 200 and revs == [2, 1], f"revs={revs}")
 
+    # ---------- 8. 整组认领生命周期 ----------
+    section("8. 整组认领：接手 / 冻结清单 / 冲突退回 / 交回")
+    PC1, PC2, PC3 = f"P-{RUN}-claim1", f"P-{RUN}-claim2", f"P-{RUN}-claim3"
+    PC_NONE = f"P-{RUN}-claimnone"
+    RC1, RC2, RC3, RC4, RCU = (f"R-{RUN}-c1", f"R-{RUN}-c2", f"R-{RUN}-c3",
+                               f"R-{RUN}-c4", f"R-{RUN}-cu")
+    claim_maps = [
+        map_body(PC1, 1, [module(BUILD_C1, C1_APP, 0x1000, "app"),
+                          module(BUILD_LIBC, C1_LIBC, 0x10000, "libc.so.6")]),
+        map_body(PC2, 1, [module(BUILD_C1, C2_APP, 0x1000, "app"),
+                          module(BUILD_LIBC, C2_LIBC, 0x10000, "libc.so.6")]),
+        map_body(PC3, 1, [module(BUILD_C2, C3_APP, 0x1000, "app"),
+                          module(BUILD_LIBC, C3_LIBC, 0x10000, "libc.so.6")]),
+    ]
+    for body in claim_maps:
+        status, data = call("POST", "/api/maps", body)
+        check(f"认领场景装载表 {body['process_start_id'][-7:]} rev1 接收",
+              status == 201, f"status={status} body={data}")
+    claim_reports = [
+        (RC1, PC1, [C1_APP + CLAIM_APP_OFF, C1_LIBC + CLAIM_LIBC_OFF]),
+        (RC2, PC2, [C2_APP + CLAIM_APP_OFF, C2_LIBC + CLAIM_LIBC_OFF]),
+        (RC3, PC3, [C3_APP + CLAIM_APP_OFF, C3_LIBC + CLAIM_LIBC_OFF]),
+        (RCU, PC_NONE, [0x7F4444444000]),
+    ]
+    for rid, pid, frames in claim_reports:
+        status, data = call("POST", "/api/reports", report_body(rid, pid, frames))
+        check(f"认领场景报告 {rid[-6:]} 接收", status == 201, f"status={status} body={data}")
+
+    status, data = call("POST", "/api/claims",
+                        {"owner_name": "张三", "report_id": f"R-{RUN}-missing"})
+    check("认领不存在的报告号 → 404 report_not_found",
+          status == 404 and data.get("error", {}).get("code") == "report_not_found",
+          f"status={status} data={data}")
+    status, data = call("POST", "/api/claims", {"owner_name": "张三", "report_id": RCU})
+    check("定位不全的报告 → 409 report_unresolved（附帧级原因）",
+          status == 409 and data.get("error", {}).get("code") == "report_unresolved"
+          and data["error"]["details"].get("reason") == "no_load_table",
+          f"status={status} data={str(data)[:300]}")
+
+    status, c1 = call("POST", "/api/claims", {"owner_name": "张三", "report_id": RC1})
+    C1 = c1.get("claim_id", "")
+    check("凭姓名+已定位报告号接手整组 → 201，冻结清单恰为 [RC1, RC2]",
+          status == 201 and c1.get("report_ids") == [RC1, RC2]
+          and c1.get("report_count") == 2 and c1.get("owner_name") == "张三"
+          and c1.get("anchor_report_id") == RC1 and C1.startswith("c-"),
+          f"status={status} data={str(c1)[:400]}")
+
+    status, gresp = call("GET", "/api/groups")
+    gc = group_of_report(gresp.get("groups", []), RC1) or {}
+    gc_claims = gc.get("active_claims", [])
+    check("归组查询在该组列出未交回认领号（含负责人与覆盖清单）",
+          status == 200 and gc.get("group_id") == c1.get("group_id")
+          and len(gc_claims) == 1 and gc_claims[0].get("claim_id") == C1
+          and gc_claims[0].get("owner_name") == "张三"
+          and gc_claims[0].get("covered_report_ids") == [RC1, RC2],
+          f"group={json.dumps(gc, ensure_ascii=False)[:400]}")
+    gd = group_of_report(gresp.get("groups", []), RC3) or {}
+    check("无认领的组 active_claims 为空", gd.get("active_claims") == [],
+          f"group={json.dumps(gd, ensure_ascii=False)[:300]}")
+
+    status, c1get = call("GET", f"/api/claims/{C1}")
+    check("凭认领号查负责人与接手时清单（均在接手时的组）",
+          status == 200 and c1get.get("owner_name") == "张三"
+          and c1get.get("status") == "active"
+          and [i["report_id"] for i in c1get.get("items", [])] == [RC1, RC2]
+          and all(i["in_anchor_group"] for i in c1get.get("items", [])),
+          f"status={status} data={str(c1get)[:400]}")
+    status, data = call("GET", "/api/claims/c-doesnotexist")
+    check("认领号不存在 → 404 claim_not_found",
+          status == 404 and data.get("error", {}).get("code") == "claim_not_found",
+          f"status={status} data={data}")
+
+    status, conflict = call("POST", "/api/claims", {"owner_name": "李四", "report_id": RC2})
+    check("组内已有未交回认领 → 409 group_claim_conflict 并列出挡路认领号",
+          status == 409 and conflict.get("error", {}).get("code") == "group_claim_conflict"
+          and conflict["error"]["details"].get("blocking_claim_ids") == [C1],
+          f"status={status} data={str(conflict)[:400]}")
+
+    status, active_list = call("GET", "/api/claims?status=active")
+    run_active = [c for c in active_list.get("claims", [])
+                  if c["anchor_report_id"].startswith(RUN_REPORT_PREFIX)]
+    check("认领失败不留部分占用：本运行活跃认领仍只有 C1",
+          [c["claim_id"] for c in run_active] == [C1],
+          f"run_active={run_active}")
+    status, c3 = call("POST", "/api/claims", {"owner_name": "李四", "report_id": RC3})
+    C3 = c3.get("claim_id", "")
+    check("失败的认领不占用其它组：另一组可正常认领",
+          status == 201 and c3.get("report_ids") == [RC3], f"status={status} data={str(c3)[:300]}")
+    status, ret3 = call("POST", f"/api/claims/{C3}/return")
+    check("交回 C3 → 200 returned，只释放该份清单",
+          status == 200 and ret3.get("status") == "returned"
+          and ret3.get("released_report_ids") == [RC3],
+          f"status={status} data={ret3}")
+
+    # 后来入组的报告不自动加入已冻结的清单
+    status, data = call("POST", "/api/reports",
+                        report_body(RC4, PC1, [C1_APP + CLAIM_APP_OFF, C1_LIBC + CLAIM_LIBC_OFF]))
+    check("新报告 RC4 入组（与 RC1 同签名）", status == 201, f"status={status} body={data}")
+    status, c1get2 = call("GET", f"/api/claims/{C1}")
+    check("后来入组的报告不自动加入：C1 冻结清单仍是 [RC1, RC2]",
+          [i["report_id"] for i in c1get2.get("items", [])] == [RC1, RC2],
+          f"items={c1get2.get('items')}")
+    status, gresp2 = call("GET", "/api/groups")
+    gc2 = group_of_report(gresp2.get("groups", []), RC1) or {}
+    check("组已增至 3 份，但认领覆盖仍只有接手时的 2 份",
+          gc2.get("report_count") == 3
+          and gc2.get("active_claims", [{}])[0].get("covered_report_ids") == [RC1, RC2],
+          f"group={json.dumps(gc2, ensure_ascii=False)[:400]}")
+    status, conflict4 = call("POST", "/api/claims", {"owner_name": "李四", "report_id": RC4})
+    check("经未被覆盖的新报告认领同组 → 仍 409 并列出 C1（整组占用）",
+          status == 409
+          and conflict4.get("error", {}).get("details", {}).get("blocking_claim_ids") == [C1],
+          f"status={status} data={str(conflict4)[:300]}")
+
+    status, ret1 = call("POST", f"/api/claims/{C1}/return")
+    check("凭认领号交回 → 200 returned，只释放这份清单",
+          status == 200 and ret1.get("status") == "returned"
+          and sorted(ret1.get("released_report_ids", [])) == [RC1, RC2]
+          and ret1.get("owner_name") == "张三" and ret1.get("returned_at"),
+          f"status={status} data={ret1}")
+    status, gresp3 = call("GET", "/api/groups")
+    gc3 = group_of_report(gresp3.get("groups", []), RC1) or {}
+    check("交回后该组不再列出未交回认领号", gc3.get("active_claims") == [],
+          f"group={json.dumps(gc3, ensure_ascii=False)[:300]}")
+    status, ret1b = call("POST", f"/api/claims/{C1}/return")
+    check("重复交回幂等 → 200 already_returned",
+          status == 200 and ret1b.get("status") == "already_returned",
+          f"status={status} data={ret1b}")
+    status, c1get3 = call("GET", f"/api/claims/{C1}")
+    check("交回后认领单仍可查（status=returned，清单原样保留）",
+          status == 200 and c1get3.get("status") == "returned"
+          and c1get3.get("returned_at")
+          and [i["report_id"] for i in c1get3.get("items", [])] == [RC1, RC2],
+          f"data={str(c1get3)[:400]}")
+
+    status, c2 = call("POST", "/api/claims", {"owner_name": "李四", "report_id": RC2})
+    C2 = c2.get("claim_id", "")
+    check("交回后同组可再认领，清单为当前整组（含后来入组的 RC4）",
+          status == 201 and c2.get("report_ids") == [RC1, RC2, RC4],
+          f"status={status} data={str(c2)[:400]}")
+    call("POST", f"/api/claims/{C2}/return")
+
+    # ---------- 9. 拆组 / 合组下的认领追溯 ----------
+    section("9. 拆组 / 合组：冻结清单不变，认领号随报告出现在各组")
+    status, c5 = call("POST", "/api/claims", {"owner_name": "王五", "report_id": RC1})
+    C5 = c5.get("claim_id", "")
+    anchor_gid = c5.get("group_id")
+    check("认领当前整组（3 份）→ 201", status == 201 and c5.get("report_ids") == [RC1, RC2, RC4],
+          f"status={status} data={str(c5)[:300]}")
+
+    # 拆组：PC2 rev2 换成 BUILD_C3 → RC2 独自移到新组
+    status, data = call("POST", "/api/maps", map_body(PC2, 2, [
+        module(BUILD_C3, C2_APP, 0x1000, "app"),
+        module(BUILD_LIBC, C2_LIBC, 0x10000, "libc.so.6"),
+    ]))
+    check("PC2 rev2 更正表接收（RC2 将拆出）", status == 201, f"status={status} body={data}")
+    status, gs = call("GET", "/api/groups")
+    g_rc1 = group_of_report(gs.get("groups", []), RC1) or {}
+    g_rc2 = group_of_report(gs.get("groups", []), RC2) or {}
+    check("拆组：RC2 移到新组，原组剩 {RC1, RC4}",
+          g_rc1.get("group_id") != g_rc2.get("group_id")
+          and {r["report_id"] for r in g_rc1.get("reports", [])} == {RC1, RC4}
+          and {r["report_id"] for r in g_rc2.get("reports", [])} == {RC2},
+          f"g1={json.dumps(g_rc1, ensure_ascii=False)[:300]} g2={json.dumps(g_rc2, ensure_ascii=False)[:300]}")
+    check("拆组后两个组都列出同一认领号（认领跟着被覆盖报告走）",
+          [a["claim_id"] for a in g_rc1.get("active_claims", [])] == [C5]
+          and [a["claim_id"] for a in g_rc2.get("active_claims", [])] == [C5]
+          and g_rc1["active_claims"][0]["covered_report_ids"] == [RC1, RC4]
+          and g_rc2["active_claims"][0]["covered_report_ids"] == [RC2],
+          f"g1_claims={g_rc1.get('active_claims')} g2_claims={g_rc2.get('active_claims')}")
+    status, c5get = call("GET", f"/api/claims/{C5}")
+    items5 = {i["report_id"]: i for i in c5get.get("items", [])}
+    check("拆组后凭认领号仍查得到负责人与完整冻结清单",
+          status == 200 and c5get.get("owner_name") == "王五"
+          and set(items5) == {RC1, RC2, RC4},
+          f"data={str(c5get)[:400]}")
+    check("冻结清单标注当前位置：RC2 已不在接手时的组，RC1/RC4 仍在",
+          items5.get(RC2, {}).get("current_group_id") == g_rc2.get("group_id")
+          and items5.get(RC2, {}).get("in_anchor_group") is False
+          and items5.get(RC1, {}).get("in_anchor_group") is True
+          and items5.get(RC4, {}).get("in_anchor_group") is True,
+          f"items={items5}")
+
+    # 合组：PC2 rev3 换回 BUILD_C1 → RC2 并回原组
+    status, data = call("POST", "/api/maps", map_body(PC2, 3, [
+        module(BUILD_C1, C2_APP, 0x1000, "app"),
+        module(BUILD_LIBC, C2_LIBC, 0x10000, "libc.so.6"),
+    ]))
+    check("PC2 rev3 更正表接收（RC2 将并回）", status == 201, f"status={status} body={data}")
+    status, gs2 = call("GET", "/api/groups")
+    g_m = group_of_report(gs2.get("groups", []), RC2) or {}
+    check("合组：RC2 并回原组 {RC1, RC2, RC4}（组 ID 与接手时一致）",
+          {r["report_id"] for r in g_m.get("reports", [])} == {RC1, RC2, RC4}
+          and g_m.get("group_id") == anchor_gid,
+          f"group={json.dumps(g_m, ensure_ascii=False)[:400]}")
+    check("合组后认领覆盖恢复为完整冻结清单",
+          g_m.get("active_claims", [{}])[0].get("claim_id") == C5
+          and g_m["active_claims"][0]["covered_report_ids"] == [RC1, RC2, RC4],
+          f"claims={g_m.get('active_claims')}")
+    status, ret5 = call("POST", f"/api/claims/{C5}/return")
+    check("交回 C5 → 200 returned", status == 200 and ret5.get("status") == "returned",
+          f"status={status} data={ret5}")
+
+    # ---------- 10. 并发认领与读写重叠 ----------
+    section("10. 并发认领（8 线程抢同组）与读写重叠下的快照一致性")
+    results: List[Tuple[int, Any]] = []
+    results_lock = threading.Lock()
+
+    def claim_worker(i: int) -> None:
+        st, body = call("POST", "/api/claims",
+                        {"owner_name": f"并发{i}号", "report_id": RC1 if i % 2 == 0 else RC2})
+        with results_lock:
+            results.append((st, body))
+
+    threads = [threading.Thread(target=claim_worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    wins = [b for st, b in results if st == 201]
+    losses = [b for st, b in results if st == 409]
+    winner = wins[0].get("claim_id") if wins else None
+    check("8 线程并发认领同组：恰好 1 个 201、其余 7 个 409",
+          len(wins) == 1 and len(losses) == 7
+          and all(b.get("error", {}).get("code") == "group_claim_conflict" for b in losses),
+          f"statuses={sorted(st for st, _ in results)}")
+    check("每个 409 都列出挡住它的认领号（即赢家）",
+          bool(winner) and all(
+              b.get("error", {}).get("details", {}).get("blocking_claim_ids") == [winner]
+              for b in losses),
+          f"winner={winner}")
+    status, active2 = call("GET", "/api/claims?status=active")
+    run_active2 = [c for c in active2.get("claims", [])
+                   if c["anchor_report_id"].startswith(RUN_REPORT_PREFIX)]
+    check("并发认领后本运行恰有 1 份活跃认领（失败方不留部分占用）",
+          [c["claim_id"] for c in run_active2] == [winner],
+          f"run_active={run_active2}")
+    if winner:
+        call("POST", f"/api/claims/{winner}/return")
+
+    # 读写重叠：一个线程连续提交新修订装载表与新报告（报告随之移组/变为定位不全），
+    # 三个线程并发查询；每个响应都必须内部自洽（来自同一份已提交状态）。
+    stop_readers = threading.Event()
+    inconsistencies: List[str] = []
+
+    def reader_worker() -> None:
+        while not stop_readers.is_set():
+            st, resp = call("GET", "/api/groups")
+            if st != 200:
+                inconsistencies.append(f"status={st}")
+                continue
+            ok = all(g["report_count"] == len(g["reports"]) for g in resp["groups"])
+            ok &= sum(g["report_count"] for g in resp["groups"]) == resp["summary"]["resolved_reports"]
+            ok &= len(resp["unresolved"]) == resp["summary"]["unresolved_reports"]
+            ok &= resp["summary"]["reports_total"] == (
+                resp["summary"]["resolved_reports"] + resp["summary"]["unresolved_reports"])
+            for g in resp["groups"]:
+                member = {r["report_id"] for r in g["reports"]}
+                for a in g["active_claims"]:
+                    ok &= set(a["covered_report_ids"]) <= member
+            if not ok:
+                inconsistencies.append(str(resp.get("state_fingerprint")))
+
+    readers = [threading.Thread(target=reader_worker) for _ in range(3)]
+    for t in readers:
+        t.start()
+    p_ovl = f"P-{RUN}-ovl"
+    for i in range(3):
+        base = OVL_APP_BASE + i * 0x10000
+        call("POST", "/api/maps", map_body(p_ovl, 1 + i, [
+            module(BUILD_C2, base, 0x1000, "app"),
+            module(BUILD_LIBC, C1_LIBC, 0x10000, "libc.so.6"),
+        ]))
+        call("POST", "/api/reports",
+             report_body(f"R-{RUN}-ovl{i}", p_ovl, [base + CLAIM_APP_OFF, C1_LIBC + CLAIM_LIBC_OFF]))
+    stop_readers.set()
+    for t in readers:
+        t.join()
+    check("读写重叠期间每次查询都基于同一份已提交状态（全部响应自洽）",
+          not inconsistencies, f"inconsistencies={inconsistencies[:3]}")
+
     # ---------- 汇总 ----------
     total = len(checks)
     passed = sum(1 for _, ok, _ in checks if ok)
@@ -470,7 +778,7 @@ def main() -> int:
                 print(f"  - {name} {('-- ' + detail) if detail else ''}")
         print("SELF-TEST RESULT: FAIL")
         return 1
-    print("SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 等全部断言通过）")
+    print("SELF-TEST RESULT: PASS（换基址 / 不同构建 / 更正移组 / 整组认领 / 拆组合组 / 并发认领 等全部断言通过）")
     return 0
 
 
